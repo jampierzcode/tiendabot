@@ -490,25 +490,30 @@ async function levantar(uuid) {
           // Desvincularon el dispositivo desde el celular: la sesión ya no sirve.
           rmSync(carpetaSesion(uuid), { recursive: true, force: true })
           esperarAlPanel(uuid)
-          await report(uuid, { status: 'disconnected' })
+          await report(uuid, { status: 'disconnected', reason: 'desvinculado' })
           return
         }
         if (codigo === DisconnectReason.connectionReplaced) {
           // Otra instancia del bot abrió la misma sesión (p. ej. dos despliegues a la vez).
           esperarAlPanel(uuid)
-          await report(uuid, { status: 'disconnected' })
+          await report(uuid, { status: 'disconnected', reason: 'otro_bot' })
           return
         }
         if (entry.status === 'qr') {
-          // WhatsApp dejó de generar QR porque nadie lo escaneó: se espera al panel.
+          // WhatsApp dejó de generar QR porque nadie lo escaneó (408): se espera al panel.
           esperarAlPanel(uuid)
-          await report(uuid, { status: 'disconnected' })
+          await report(uuid, { status: 'disconnected', reason: 'qr_vencido' })
           return
         }
+        // 405 = WhatsApp rechazó la conexión, casi siempre por versión de WhatsApp Web
+        // vieja: se olvida la guardada para que el próximo intento pida la vigente.
+        if (codigo === 405) versionWA = null
         // Corte de red u otro: se reintenta con espera creciente. Solo se avisa
         // al panel si no se recupera, para no asustar por un corte de segundos.
         const n = registrarFallo(uuid)
-        if (!estabaConectado || n >= 3) await report(uuid, { status: 'disconnected' })
+        if (!estabaConectado || n >= 3) {
+          await report(uuid, { status: 'disconnected', reason: codigo === 405 ? 'rechazado' : 'red' })
+        }
       }
     })
 
@@ -534,7 +539,7 @@ async function levantar(uuid) {
     log(uuid, 'no pudo iniciar', e.message)
     clients.delete(uuid)
     registrarFallo(uuid)
-    await report(uuid, { status: 'disconnected' })
+    await report(uuid, { status: 'disconnected', reason: 'inicio' })
   }
 }
 
