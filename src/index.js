@@ -280,6 +280,21 @@ function nombreArchivo(nombre, url) {
   return extDe(base) === ext ? base : `${base}.${ext}`
 }
 
+/**
+ * Deja el chat como «no leído» en el celular del negocio: el bot se despidió y
+ * ahora le toca a una persona. Si WhatsApp no lo acepta, no se corta nada.
+ */
+async function dejarSinLeer(uuid, sock, jid, ultimo) {
+  try {
+    await sock.chatModify(
+      { markRead: false, lastMessages: [{ key: ultimo.key, messageTimestamp: ultimo.messageTimestamp }] },
+      jid
+    )
+  } catch (e) {
+    log(uuid, 'no pude dejar el chat como no leído', e.message)
+  }
+}
+
 async function atender(uuid, lote) {
   const entry = clients.get(uuid)
   if (!entry || entry.status !== 'connected') return
@@ -291,17 +306,17 @@ async function atender(uuid, lote) {
     .filter(Boolean)
   // Si alguno no es texto (foto, audio…), se avisa el tipo del último que no lo sea.
   const noTexto = [...lote].reverse().find((x) => x.kind !== 'chat')
+  // «Escribiendo…» sale solo si el backend está pensando una respuesta: con el
+  // chat en pausa contesta al instante y el cliente no debe ver nada.
+  let escribiendo = null
+  // Lo último que mandó el bot en este turno (para dejar el chat sin leer).
+  let enviado = null
 
   try {
     const telefono = await telefonoDe(sock, jid, ultimo.key.remoteJidAlt)
     if (process.env.DEBUG_INBOUND !== '0') {
       log(uuid, 'mensaje entrante', JSON.stringify({ jid, resuelto: telefono, n: lote.length }))
     }
-
-    try {
-      await sock.readMessages(lote.map((x) => x.m.key))
-      await sock.sendPresenceUpdate('composing', jid)
-    } catch {}
 
     // Fotos que mandó el cliente: se descargan para que el asistente las vea.
     const imagenes = []
@@ -316,8 +331,22 @@ async function atender(uuid, lote) {
       }
     }
 
+    escribiendo = setTimeout(() => sock.sendPresenceUpdate('composing', jid).catch(() => {}), 1000)
     const r = await api.inbound(uuid, telefono, textos.join('\n'), noTexto?.kind || 'chat', imagenes)
+    clearTimeout(escribiendo)
     const media = r?.media || []
+
+    // El visto se pone solo si el bot atiende. Si calla (una persona tomó el
+    // chat) o acaba de derivar, el mensaje queda sin leer: marcarlo le quitaría
+    // al celular del negocio el aviso y el globito, y nadie se enteraría.
+    const responde = Boolean(r?.reply || media.length)
+    if (responde) {
+      try {
+        if (!r.atiendePersona) await sock.readMessages(lote.map((x) => x.m.key))
+        await sock.sendPresenceUpdate('composing', jid)
+      } catch {}
+    }
+
     // Las fotos que pidió el asistente llevan la respuesta; lo del saludo
     // (catálogo en PDF, productos destacados) sale después del texto.
     const fotos = media.filter((f) => !f.trasTexto && f.tipo !== 'documento')
@@ -335,7 +364,7 @@ async function atender(uuid, lote) {
       const ultima = i === fotos.length - 1
       const juntar = ultima && reply && reply.length <= 1000
       try {
-        await enviar(
+        enviado = await enviar(
           uuid,
           sock,
           jid,
@@ -350,28 +379,31 @@ async function atender(uuid, lote) {
       }
     }
 
-    if (reply) await enviar(uuid, sock, jid, { text: reply }, reply)
+    if (reply) enviado = await enviar(uuid, sock, jid, { text: reply }, reply)
 
     for (const f of despues) {
       await sleep(700 + Math.random() * 600)
       try {
         if (f.tipo === 'documento') {
           const nombre = nombreArchivo(f.nombre, f.url)
-          await enviar(uuid, sock, jid, {
+          enviado = await enviar(uuid, sock, jid, {
             document: { url: urlDe(f.url) },
             fileName: nombre,
             mimetype: mimeDe(nombre),
           })
         } else {
-          await enviar(uuid, sock, jid, { image: { url: urlDe(f.url) }, caption: f.caption }, f.caption || null)
+          enviado = await enviar(uuid, sock, jid, { image: { url: urlDe(f.url) }, caption: f.caption }, f.caption || null)
         }
       } catch (e) {
         log(uuid, 'no pude enviar adjunto del saludo', e.message)
       }
     }
+
+    if (r?.atiendePersona && enviado?.key) await dejarSinLeer(uuid, sock, jid, enviado)
   } catch (e) {
     log(uuid, 'error al responder', e.message)
   } finally {
+    clearTimeout(escribiendo)
     try {
       await sock.sendPresenceUpdate('paused', jid)
     } catch {}
